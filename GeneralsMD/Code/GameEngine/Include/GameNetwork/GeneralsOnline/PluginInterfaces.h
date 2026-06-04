@@ -69,6 +69,7 @@ public:
     static void LoadPlugin(const char* szPluginName);
     static void Authenticate();
     static void UnloadPlugin();
+    static void ClearHostCallbacks();
     static void Tick();
 
     static void RefreshToken();
@@ -110,6 +111,7 @@ public:
 
     // Func defs
     typedef void (*FuncDefSetLoggingFunction)(LoggingFunc);
+    typedef void (*FuncDefClearHostCallbacks)(void);
 
     typedef void (*OnConnectionStateChangedCallbackFunc)(const char*, uint64_t, EConnectionState);
     typedef int (*FuncDefInitialize)(OnConnectionStateChangedCallbackFunc connectionStateChangedCB);
@@ -135,6 +137,7 @@ public:
     struct AnticheatPluginFunctionPtrs
     {
         FuncDefSetLoggingFunction fnSetLoggingFunction = nullptr;
+        FuncDefClearHostCallbacks fnClearHostCallbacks = nullptr;
         FuncDefInitialize fnInitialize = nullptr;
         FuncDefIsExternalProcessRunning fnIsExternalProcessRunning = nullptr;
         FuncDefGetAnticheatIdentifier fnGetAnticheatIdentifier = nullptr;
@@ -172,6 +175,12 @@ public:
     static bool m_bPluginLoadFailed;
 
     static int64_t m_tokenCreationTime;
+    static bool m_bSessionActive;
+    static bool m_bLoginInFlight;
+    static bool m_bEventsHooked;
+    static bool m_bShuttingDown;
+    static uint64_t m_callbackGeneration;
+    static uint64_t m_loginCallbackGeneration;
 };
 
 extern HWND ApplicationHWnd;
