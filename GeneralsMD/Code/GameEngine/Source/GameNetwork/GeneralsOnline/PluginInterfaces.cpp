@@ -104,7 +104,7 @@ void AnticheatPlugInterface::LoadPlugin(const char* szPluginName)
         Functions.fnSetLoggingFunction([](const char* szMsg)
             {
                 //MessageBoxA(nullptr, szMsg, szMsg, MB_OK);
-                NetworkLog(ELogVerbosity::LOG_RELEASE, szMsg);
+                NetworkLog(ELogVerbosity::LOG_RELEASE, "%s", szMsg != nullptr ? szMsg : "(null)");
             });
 
         // Initialize AC
@@ -348,7 +348,7 @@ bool AnticheatPlugInterface::g_bPendingExitLobby = false;
 
 void AnticheatPlugInterface::AC_NetworkMessageArrived(uint32_t goUserID, void* pData, uint32_t dataLen)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefACMessageArrivedViaTransport messageArrivedFn = nullptr;
 
     if (pData == nullptr || dataLen == 0)
     {
@@ -356,54 +356,89 @@ void AnticheatPlugInterface::AC_NetworkMessageArrived(uint32_t goUserID, void* p
         return;
     }
 
-    if (m_bShuttingDown || !m_bSessionActive)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE,
-            "[AC] Dropping AC network message generation=%llu peer=%u shuttingDown=%d active=%d",
-            (unsigned long long)m_callbackGeneration,
-            goUserID,
-            m_bShuttingDown ? 1 : 0,
-            m_bSessionActive ? 1 : 0);
-        return;
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (m_bShuttingDown || !m_bSessionActive)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] Dropping AC network message generation=%llu peer=%u shuttingDown=%d active=%d",
+                (unsigned long long)m_callbackGeneration,
+                goUserID,
+                m_bShuttingDown ? 1 : 0,
+                m_bSessionActive ? 1 : 0);
+            return;
+        }
+
+        if (IsPluginLoaded())
+        {
+            messageArrivedFn = Functions.fnACMessageArrivedViaTransport;
+        }
     }
 
-    // TODO: Cache all of these getprocaddresses
-    if (IsPluginLoaded() && Functions.fnACMessageArrivedViaTransport != nullptr)
+    if (messageArrivedFn != nullptr)
     {
         NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] fnOnMessageArrivedViaTransport");
-        Functions.fnACMessageArrivedViaTransport(goUserID, pData, dataLen);
+        messageArrivedFn(goUserID, pData, dataLen);
     }
 }
 
 
 void AnticheatPlugInterface::Authenticate()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefLogin loginFn = nullptr;
 
-    if (m_bShuttingDown || m_bLoginInFlight)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE,
-            "[AC] Authenticate ignored generation=%llu loginInFlight=%d shuttingDown=%d",
-            (unsigned long long)m_callbackGeneration,
-            m_bLoginInFlight ? 1 : 0,
-            m_bShuttingDown ? 1 : 0);
-        return;
-    }
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
 
-    if (IsPluginLoaded() && Functions.fnLogin != nullptr && Functions.fnIsLoggedIn != nullptr)
-    {
-        NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-        if (pAuthInterface == nullptr)
+        if (m_bShuttingDown || m_bLoginInFlight)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] Authenticate ignored generation=%llu loginInFlight=%d shuttingDown=%d",
+                (unsigned long long)m_callbackGeneration,
+                m_bLoginInFlight ? 1 : 0,
+                m_bShuttingDown ? 1 : 0);
+            return;
+        }
+
+        if (!IsPluginLoaded() || Functions.fnLogin == nullptr)
         {
             return;
         }
 
-        std::string authToken = pAuthInterface->GetAuthToken();
+        loginFn = Functions.fnLogin;
+    }
+
+    NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+    if (pAuthInterface == nullptr)
+    {
+        return;
+    }
+
+    std::string authToken = pAuthInterface->GetAuthToken();
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+        if (m_bShuttingDown || m_bLoginInFlight)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] Authenticate ignored after auth lookup generation=%llu loginInFlight=%d shuttingDown=%d",
+                (unsigned long long)m_callbackGeneration,
+                m_bLoginInFlight ? 1 : 0,
+                m_bShuttingDown ? 1 : 0);
+            return;
+        }
+
         ++m_loginCallbackGeneration;
-        const uint64_t loginGeneration = m_loginCallbackGeneration;
         m_bLoginInFlight = true;
-        Functions.fnLogin(authToken.c_str(),
-            [](bool bSuccess)
+    }
+
+    loginFn(authToken.c_str(),
+        [](bool bSuccess)
+        {
+            FuncDefIsLoggedIn isLoggedInFn = nullptr;
+            FuncDefGetMiddlewareAuthToken getMiddlewareAuthTokenFn = nullptr;
+
             {
                 std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
 
@@ -426,114 +461,156 @@ void AnticheatPlugInterface::Authenticate()
                 }
 
                 m_tokenCreationTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::utc_clock::now().time_since_epoch()).count();
+                isLoggedInFn = Functions.fnIsLoggedIn;
+                getMiddlewareAuthTokenFn = Functions.fnGetMiddlewareAuthToken;
+            }
 
-                if (Functions.fnIsLoggedIn != nullptr && Functions.fnIsLoggedIn())
+            if (isLoggedInFn != nullptr && isLoggedInFn())
+            {
+                char buf[4196];
+                if (getMiddlewareAuthTokenFn != nullptr && getMiddlewareAuthTokenFn(buf, sizeof(buf)))
                 {
-                    char buf[4196];
-                    if (Functions.fnGetMiddlewareAuthToken != nullptr && Functions.fnGetMiddlewareAuthToken(buf, sizeof(buf)))
-                    {
-                        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Got MW token: %s", buf);
+                    NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Got MW token: %s", buf);
 
-                        // Now we can begin login
-                        NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-                        if (pAuthInterface != nullptr)
-                        {
-                            pAuthInterface->SendMiddlewareToken(std::string(buf));
-                        }
-                        else
-                        {
-                            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] ERROR: Auth interface became null during login callback");
-                        }
+                    // Now we can begin login
+                    NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+                    if (pAuthInterface != nullptr)
+                    {
+                        pAuthInterface->SendMiddlewareToken(std::string(buf));
+                    }
+                    else
+                    {
+                        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] ERROR: Auth interface became null during login callback");
                     }
                 }
-                else
-                {
-                    // TODO_AC: Handle this, its a fatal error
-                }
-
-                
-            });
-        (void)loginGeneration;
-    }
+            }
+            else
+            {
+                // TODO_AC: Handle this, its a fatal error
+            }
+        });
 }
 
 bool g_bSessionStarted = false;
 
 void AnticheatPlugInterface::BeginSession()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefIsLoggedIn isLoggedInFn = nullptr;
+    FuncDefBeginSession beginSessionFn = nullptr;
 
-    NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession() called");
-    NetworkLog(ELogVerbosity::LOG_RELEASE,
-        "[AC] IsPluginLoaded=%d, fnBeginSession=%p generation=%llu active=%d shuttingDown=%d",
-        IsPluginLoaded(),
-        Functions.fnBeginSession,
-        (unsigned long long)m_callbackGeneration,
-        m_bSessionActive ? 1 : 0,
-        m_bShuttingDown ? 1 : 0);
-
-    if (m_bShuttingDown)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession ignored during shutdown");
-        return;
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession() called");
+        NetworkLog(ELogVerbosity::LOG_RELEASE,
+            "[AC] IsPluginLoaded=%d, fnBeginSession=%p generation=%llu active=%d shuttingDown=%d",
+            IsPluginLoaded(),
+            Functions.fnBeginSession,
+            (unsigned long long)m_callbackGeneration,
+            m_bSessionActive ? 1 : 0,
+            m_bShuttingDown ? 1 : 0);
+
+        if (m_bShuttingDown)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession ignored during shutdown");
+            return;
+        }
+
+        if (m_bSessionActive)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession ignored; host session already active");
+            return;
+        }
+
+        if (!IsPluginLoaded() || Functions.fnBeginSession == nullptr)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] ERROR: Cannot call fnBeginSession - plugin not loaded or function pointer is null");
+            return;
+        }
+
+        isLoggedInFn = Functions.fnIsLoggedIn;
+        beginSessionFn = Functions.fnBeginSession;
     }
 
-    if (m_bSessionActive)
-    {
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession ignored; host session already active");
-        return;
-    }
-
-    if (Functions.fnIsLoggedIn != nullptr && !Functions.fnIsLoggedIn())
+    if (isLoggedInFn != nullptr && !isLoggedInFn())
     {
         NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] BeginSession ignored; plugin is not logged in yet");
         return;
     }
-    
-    if (IsPluginLoaded() && Functions.fnBeginSession != nullptr)
+
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Calling plugin fnBeginSession()");
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+        if (m_bShuttingDown || m_bSessionActive)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] BeginSession ignored after login check generation=%llu active=%d shuttingDown=%d",
+                (unsigned long long)m_callbackGeneration,
+                m_bSessionActive ? 1 : 0,
+                m_bShuttingDown ? 1 : 0);
+            return;
+        }
+
         ++m_callbackGeneration;
-        m_bEventsHooked = true;
-        Functions.fnBeginSession();
-        g_bSessionStarted = true;
         m_bSessionActive = true;
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Plugin fnBeginSession() completed");
+        m_bEventsHooked = false;
     }
-    else
+
+    NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Calling plugin fnBeginSession()");
+    beginSessionFn();
+
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] ERROR: Cannot call fnBeginSession - plugin not loaded or function pointer is null");
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+        if (m_bShuttingDown)
+        {
+            m_bSessionActive = false;
+            g_bSessionStarted = false;
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Plugin fnBeginSession() completed during shutdown");
+            return;
+        }
+
+        g_bSessionStarted = true;
+        m_bEventsHooked = true;
+        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Plugin fnBeginSession() completed");
     }
 }
 
 void AnticheatPlugInterface::EndSession()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefEndSession endSessionFn = nullptr;
 
-    NetworkLog(ELogVerbosity::LOG_RELEASE,
-        "[AC] EndSession() called generation=%llu active=%d shuttingDown=%d",
-        (unsigned long long)m_callbackGeneration,
-        m_bSessionActive ? 1 : 0,
-        m_bShuttingDown ? 1 : 0);
-
-    if (!m_bSessionActive)
     {
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        NetworkLog(ELogVerbosity::LOG_RELEASE,
+            "[AC] EndSession() called generation=%llu active=%d shuttingDown=%d",
+            (unsigned long long)m_callbackGeneration,
+            m_bSessionActive ? 1 : 0,
+            m_bShuttingDown ? 1 : 0);
+
+        if (!m_bSessionActive)
+        {
+            ++m_callbackGeneration;
+            m_bEventsHooked = false;
+            g_bSessionStarted = false;
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] EndSession ignored; host session is not active");
+            return;
+        }
+
         ++m_callbackGeneration;
         m_bEventsHooked = false;
         g_bSessionStarted = false;
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] EndSession ignored; host session is not active");
-        return;
+        m_bSessionActive = false;
+
+        if (IsPluginLoaded())
+        {
+            endSessionFn = Functions.fnEndSession;
+        }
     }
 
-    ++m_callbackGeneration;
-    m_bEventsHooked = false;
-    if (IsPluginLoaded() && Functions.fnEndSession != nullptr)
+    if (endSessionFn != nullptr)
     {
-        Functions.fnEndSession();
+        endSessionFn();
     }
-
-    g_bSessionStarted = false;
-    m_bSessionActive = false;
 }
 
 bool AnticheatPlugInterface::DoesACPluginProvideSecureGameTransport()
@@ -613,27 +690,54 @@ uint64_t AnticheatPlugInterface::m_loginCallbackGeneration = 0;
 
 bool AnticheatPlugInterface::RegisterPlayer(std::string mwUserID, uint32_t goUserID)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    bool shouldBeginSession = false;
+    FuncDefRegisterPlayer registerPlayerFn = nullptr;
 
-    if (m_bShuttingDown)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE,
-            "[AC] RegisterPlayer ignored during shutdown generation=%llu peer=%u",
-            (unsigned long long)m_callbackGeneration,
-            goUserID);
-        return false;
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (m_bShuttingDown)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] RegisterPlayer ignored during shutdown generation=%llu peer=%u",
+                (unsigned long long)m_callbackGeneration,
+                goUserID);
+            return false;
+        }
+
+        shouldBeginSession = !g_bSessionStarted;
     }
 
-    if (!g_bSessionStarted) // TODO_AC: This is hacky, it's because on lobby join, the server can send AC_REGISTER_PLAYER before we join the lobby, so we didnt actually start the session yet. We should buffer these messages until session start or something instead of relying on this hacky global
+    if (shouldBeginSession) // TODO_AC: This is hacky, it's because on lobby join, the server can send AC_REGISTER_PLAYER before we join the lobby, so we didnt actually start the session yet. We should buffer these messages until session start or something instead of relying on this hacky global
     {
         AnticheatPlugInterface::BeginSession();
     }
 
-    if (IsPluginLoaded() && Functions.fnRegisterPlayer != nullptr)
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (m_bShuttingDown || !m_bSessionActive)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] RegisterPlayer ignored generation=%llu peer=%u shuttingDown=%d active=%d",
+                (unsigned long long)m_callbackGeneration,
+                goUserID,
+                m_bShuttingDown ? 1 : 0,
+                m_bSessionActive ? 1 : 0);
+            return false;
+        }
+
+        if (IsPluginLoaded())
+        {
+            registerPlayerFn = Functions.fnRegisterPlayer;
+        }
+    }
+
+    if (registerPlayerFn != nullptr)
     {
         NetworkLog(ELogVerbosity::LOG_RELEASE, "RegisterPlayer: %s to %" PRIu32, mwUserID.c_str(), goUserID);
 
-        bool bReg = Functions.fnRegisterPlayer(mwUserID.c_str(), goUserID);
+        bool bReg = registerPlayerFn(mwUserID.c_str(), goUserID);
         NetworkLog(ELogVerbosity::LOG_RELEASE, "RegisterPlayerFunc result: %d", bReg);
         return bReg;
     }
@@ -644,24 +748,33 @@ bool AnticheatPlugInterface::RegisterPlayer(std::string mwUserID, uint32_t goUse
 
 bool AnticheatPlugInterface::DeregisterPlayer(std::string mwUserID, uint32_t goUserID)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefDeregisterPlayer deregisterPlayerFn = nullptr;
 
-    if (m_bShuttingDown || !m_bSessionActive)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE,
-            "[AC] DeregisterPlayer ignored generation=%llu peer=%u shuttingDown=%d active=%d",
-            (unsigned long long)m_callbackGeneration,
-            goUserID,
-            m_bShuttingDown ? 1 : 0,
-            m_bSessionActive ? 1 : 0);
-        return false;
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (m_bShuttingDown || !m_bSessionActive)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] DeregisterPlayer ignored generation=%llu peer=%u shuttingDown=%d active=%d",
+                (unsigned long long)m_callbackGeneration,
+                goUserID,
+                m_bShuttingDown ? 1 : 0,
+                m_bSessionActive ? 1 : 0);
+            return false;
+        }
+
+        if (IsPluginLoaded())
+        {
+            deregisterPlayerFn = Functions.fnDeregisterPlayer;
+        }
     }
 
-    if (IsPluginLoaded() && Functions.fnDeregisterPlayer != nullptr)
+    if (deregisterPlayerFn != nullptr)
     {
         NetworkLog(ELogVerbosity::LOG_RELEASE, "DeregisterPlayer: %s to %" PRIu32, mwUserID.c_str(), goUserID);
 
-        bool bReg = Functions.fnDeregisterPlayer(mwUserID.c_str(), goUserID);
+        bool bReg = deregisterPlayerFn(mwUserID.c_str(), goUserID);
         NetworkLog(ELogVerbosity::LOG_RELEASE, "DeregisterPlayerFunc result: %d", bReg);
         return bReg;
     }
@@ -671,89 +784,145 @@ bool AnticheatPlugInterface::DeregisterPlayer(std::string mwUserID, uint32_t goU
 
 void AnticheatPlugInterface::Tick()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefTick tickFn = nullptr;
+    FuncDefIsLoggedIn isLoggedInFn = nullptr;
 
-    if (m_bShuttingDown)
     {
-        return;
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (m_bShuttingDown)
+        {
+            return;
+        }
+
+        if (IsPluginLoaded())
+        {
+            tickFn = Functions.fnTick;
+            isLoggedInFn = Functions.fnIsLoggedIn;
+        }
     }
 
-    if (IsPluginLoaded() && Functions.fnTick != nullptr)
+    if (tickFn != nullptr)
     {
-        Functions.fnTick();
+        tickFn();
+    }
 
-        // Do we need to refresh our token?
-        if (Functions.fnIsLoggedIn != nullptr && Functions.fnIsLoggedIn())
+    // Do we need to refresh our token?
+    if (isLoggedInFn != nullptr && isLoggedInFn())
+    {
+        int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::utc_clock::now().time_since_epoch()).count();
+        if (m_tokenCreationTime != -1 && now - m_tokenCreationTime >= 45 * 60 * 1000) // refresh every 45m, tokens last 60m, giving us a 15m buffer to refresh and retry if something goes wrong
         {
-            int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::utc_clock::now().time_since_epoch()).count();
-            if (m_tokenCreationTime != -1 && now - m_tokenCreationTime >= 45 * 60 * 1000) // refresh every 45m, tokens last 60m, giving us a 15m buffer to refresh and retry if something goes wrong
-            {
-                NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Token is about to expire, refreshing...");
-                RefreshToken();
-            }
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Token is about to expire, refreshing...");
+            RefreshToken();
         }
     }
 }
 
 void AnticheatPlugInterface::RefreshToken()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    FuncDefRefreshToken refreshTokenFn = nullptr;
+    FuncDefIsLoggedIn isLoggedInFn = nullptr;
 
-    if (m_bShuttingDown || m_bLoginInFlight)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE,
-            "[AC] RefreshToken ignored generation=%llu loginInFlight=%d shuttingDown=%d",
-            (unsigned long long)m_callbackGeneration,
-            m_bLoginInFlight ? 1 : 0,
-            m_bShuttingDown ? 1 : 0);
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (m_bShuttingDown || m_bLoginInFlight)
+        {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] RefreshToken ignored generation=%llu loginInFlight=%d shuttingDown=%d",
+                (unsigned long long)m_callbackGeneration,
+                m_bLoginInFlight ? 1 : 0,
+                m_bShuttingDown ? 1 : 0);
+            return;
+        }
+
+        if (!IsPluginLoaded() || Functions.fnRefreshToken == nullptr || Functions.fnIsLoggedIn == nullptr)
+        {
+            return;
+        }
+
+        refreshTokenFn = Functions.fnRefreshToken;
+        isLoggedInFn = Functions.fnIsLoggedIn;
+    }
+
+    if (isLoggedInFn == nullptr || !isLoggedInFn())
+    {
         return;
     }
 
-    if (IsPluginLoaded() && Functions.fnRefreshToken != nullptr && Functions.fnIsLoggedIn != nullptr)
+    NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Refreshing token");
+    NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
+    if (pAuthInterface == nullptr)
     {
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Refreshing token");
-        NGMP_OnlineServices_AuthInterface* pAuthInterface = NGMP_OnlineServicesManager::GetInterface<NGMP_OnlineServices_AuthInterface>();
-        if (pAuthInterface == nullptr)
+        return;
+    }
+
+    std::string authToken = pAuthInterface->GetAuthToken();
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+        if (m_bShuttingDown || m_bLoginInFlight)
         {
+            NetworkLog(ELogVerbosity::LOG_RELEASE,
+                "[AC] RefreshToken ignored after auth lookup generation=%llu loginInFlight=%d shuttingDown=%d",
+                (unsigned long long)m_callbackGeneration,
+                m_bLoginInFlight ? 1 : 0,
+                m_bShuttingDown ? 1 : 0);
             return;
         }
 
         m_tokenCreationTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::utc_clock::now().time_since_epoch()).count();
         ++m_loginCallbackGeneration;
         m_bLoginInFlight = true;
-
-        std::string authToken = pAuthInterface->GetAuthToken();
-        Functions.fnRefreshToken(authToken.c_str(),
-            [](bool bSuccess)
-            {
-                std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
-                AnticheatPlugInterface::m_bLoginInFlight = false;
-                NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Refreshed token: %d", bSuccess);
-                if (!bSuccess)
-                {
-                    NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] ERROR: Token refresh failed");
-                    // TODO_AC: Handle this, its a fatal error
-                    return;
-                }
-            });
     }
+
+    refreshTokenFn(authToken.c_str(),
+        [](bool bSuccess)
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+            AnticheatPlugInterface::m_bLoginInFlight = false;
+            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Refreshed token: %d", bSuccess);
+            if (!bSuccess)
+            {
+                NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] ERROR: Token refresh failed");
+                // TODO_AC: Handle this, its a fatal error
+                return;
+            }
+        });
 }
 
 void AnticheatPlugInterface::ClearHostCallbacks()
 {
-    if (Functions.fnClearHostCallbacks != nullptr)
+    FuncDefClearHostCallbacks clearHostCallbacksFn = nullptr;
     {
-        Functions.fnClearHostCallbacks();
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+        clearHostCallbacksFn = Functions.fnClearHostCallbacks;
+    }
+
+    if (clearHostCallbacksFn != nullptr)
+    {
+        clearHostCallbacksFn();
         NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Cleared plugin host callbacks");
     }
 }
 
 void AnticheatPlugInterface::UnloadPlugin()
 {
-    std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+    HMODULE moduleToUnload = nullptr;
+    FuncDefClearHostCallbacks clearHostCallbacksFn = nullptr;
+    FuncDefEndSession endSessionFn = nullptr;
+    FuncDefShutdown shutdownFn = nullptr;
+    bool hadActiveSession = false;
 
-    if (IsPluginLoaded())
     {
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+
+        if (!IsPluginLoaded())
+        {
+            return;
+        }
+
         NetworkLog(ELogVerbosity::LOG_RELEASE,
             "[AC] Starting Shutdown generation=%llu active=%d loginInFlight=%d eventsHooked=%d",
             (unsigned long long)m_callbackGeneration,
@@ -761,34 +930,55 @@ void AnticheatPlugInterface::UnloadPlugin()
             m_bLoginInFlight ? 1 : 0,
             m_bEventsHooked ? 1 : 0);
 
+        moduleToUnload = g_hACPluginModule;
+        clearHostCallbacksFn = Functions.fnClearHostCallbacks;
+        endSessionFn = Functions.fnEndSession;
+        shutdownFn = Functions.fnShutdown;
+        hadActiveSession = m_bSessionActive;
+
         m_bShuttingDown = true;
         ++m_callbackGeneration;
         ++m_loginCallbackGeneration;
         m_bEventsHooked = false;
         m_bLoginInFlight = false;
-
-        ClearHostCallbacks();
-
-        if (m_bSessionActive && Functions.fnEndSession != nullptr)
-        {
-            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Ending active session before plugin shutdown");
-            Functions.fnEndSession();
-        }
         m_bSessionActive = false;
         g_bSessionStarted = false;
+    }
 
-        if (Functions.fnShutdown != nullptr)
-        {
-            NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Shutdown in progress");
-            Functions.fnShutdown();
-        }
-        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Shutdown Complete");
+    if (clearHostCallbacksFn != nullptr)
+    {
+        clearHostCallbacksFn();
+        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Cleared plugin host callbacks");
+    }
 
+    if (hadActiveSession && endSessionFn != nullptr)
+    {
+        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Ending active session before plugin shutdown");
+        endSessionFn();
+    }
+
+    if (shutdownFn != nullptr)
+    {
+        NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Shutdown in progress");
+        shutdownFn();
+    }
+    NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Shutdown Complete");
+
+    if (moduleToUnload != nullptr)
+    {
         NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Unloading plugin");
-        FreeLibrary(g_hACPluginModule);
-        g_hACPluginModule = nullptr;
-        Functions = AnticheatPluginFunctionPtrs();
-        m_bPluginLoadFailed = false;
+        FreeLibrary(moduleToUnload);
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_ACHostStateMutex);
+        if (g_hACPluginModule == moduleToUnload)
+        {
+            g_hACPluginModule = nullptr;
+            Functions = AnticheatPluginFunctionPtrs();
+            m_bPluginLoadFailed = false;
+        }
+
         NetworkLog(ELogVerbosity::LOG_RELEASE, "[AC] Unloaded plugin");
     }
 }
